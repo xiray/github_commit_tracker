@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CommitLens · GitHub 提交追踪</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark" id="brand-mark"></span>
+    <div class="brand-text">
+      <h1>CommitLens</h1>
+      <p>GitHub 提交追踪</p>
+    </div>
+  </div>
+
+  <div class="search-zone">
+    <form class="search" id="search-form" autocomplete="off">
+      <span class="search-ico" id="search-ico"></span>
+      <input id="search-input" type="text" placeholder="搜索 GitHub 用户名，输入即联想（如 torvalds）"
+             spellcheck="false" autocapitalize="off" autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="suggest">
+      <button class="btn primary" type="submit" id="search-btn">搜索</button>
+    </form>
+    <div class="suggest" id="suggest" hidden></div>
+  </div>
+
+  <div class="topbar-right">
+    <button class="chip" id="rate-badge" title="GitHub API 剩余配额">
+      <span id="rate-ico"></span><span id="rate-text">配额读取中</span>
+    </button>
+    <button class="btn ghost icon-only" id="btn-token" title="设置 GitHub Token">
+      <span id="token-ico"></span>
+    </button>
+  </div>
+</header>
+
+<main class="shell">
+  <!-- 左：用户 + 仓库 -->
+  <aside class="panel side">
+    <div class="user-card" id="user-card"></div>
+    <div class="side-search">
+      <span class="side-search-ico" id="filter-ico"></span>
+      <input id="repo-filter" type="text" placeholder="筛选仓库" spellcheck="false">
+    </div>
+    <div class="repo-list" id="repo-list"></div>
+    <div class="side-foot" id="side-foot"></div>
+  </aside>
+
+  <div class="resizer" id="rz-side" role="separator" aria-orientation="vertical"
+       aria-label="拖动调整左侧栏宽度" tabindex="0" title="拖动调整宽度 · 双击恢复默认"></div>
+
+  <!-- 中：提交树 -->
+  <section class="panel main">
+    <div class="main-head" id="repo-head"></div>
+    <div class="graph-wrap" id="graph-wrap">
+      <div class="graph-inner" id="graph-inner">
+        <div class="graph-layer" id="graph-svg"></div>
+        <div class="graph-rows" id="graph-rows"></div>
+      </div>
+      <div class="empty" id="empty">
+        <div class="empty-ico" id="empty-ico"></div>
+        <h2>还没有载入提交</h2>
+        <p>在上面搜索一个 GitHub 用户名，选一个仓库，这里就会画出它的提交树。</p>
+        <div class="examples">
+          <button data-example="torvalds">torvalds</button>
+          <button data-example="vuejs">vuejs</button>
+          <button data-example="sindresorhus">sindresorhus</button>
+          <button data-example="microsoft">microsoft</button>
+        </div>
+      </div>
+    </div>
+    <div class="graph-foot" id="graph-foot" hidden></div>
+
+    <!-- 文件视图：目录树 -->
+    <div class="files-view" id="files-view" hidden>
+      <div class="files-bar" id="files-bar"></div>
+      <div class="files-scroll" id="files-scroll"></div>
+    </div>
+  </section>
+
+  <div class="resizer" id="rz-detail" role="separator" aria-orientation="vertical"
+       aria-label="拖动调整右侧详情栏宽度" tabindex="0" title="拖动调整宽度 · 双击恢复默认"></div>
+
+  <aside class="panel detail" id="detail">
+    <div class="detail-empty">
+      <div class="empty-ico" id="detail-empty-ico"></div>
+      <p>点击左侧任意一次提交，查看时间、内容、变更文件和构建产物。</p>
+    </div>
+  </aside>
+</main>
+
+<!-- Token 设置 -->
+<div class="modal-mask" id="token-modal" hidden>
+  <div class="modal">
+    <div class="modal-head">
+      <h2>GitHub Token</h2>
+      <button class="btn ghost icon-only" id="token-close"></button>
+    </div>
+    <p class="modal-desc">
+      不填也能用，但匿名配额只有 <b>60 次/小时</b>，翻几个仓库就用完了。
+      填一个 <b>personal access token</b> 可以提到 5000 次/小时，也能看到 Actions 构建产物。<br>
+      这个站也可以直接填 <b>站点密码</b>，后台会自动换成高配额。
+    </p>
+    <input id="token-input" type="password" placeholder="ghp_xxxxxxxxxxxx 或站点密码" spellcheck="false" autocomplete="off">
+    <p class="modal-tip">
+      只保存在这台机器的浏览器 localStorage 里，服务端仅做转发，不落盘。
+      生成地址：<a href="https://github.com/settings/tokens" target="_blank" rel="noreferrer">github.com/settings/tokens</a>
+    </p>
+    <div class="modal-actions">
+      <button class="btn ghost" id="token-clear">清除</button>
+      <button class="btn primary" id="token-save">保存</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast-stack" id="toast-stack"></div>
+
+<script src="js/icons.js"></script>
+<script src="js/graph.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>

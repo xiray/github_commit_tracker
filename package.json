@@ -1,0 +1,14 @@
+{
+  "name": "commitlens",
+  "version": "1.0.0",
+  "private": true,
+  "description": "GitHub 提交追踪器：搜索用户名、看提交时间/内容/产物、gitk 风格可视化提交树",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
