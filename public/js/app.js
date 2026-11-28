@@ -916,12 +916,20 @@ async function searchUser(query) {
   setBusy(true);
   try {
     const data = await API.get('/api/lookup', { q });
+    // owner/name 精确命中仓库 → 直接开仓库；否则精确命中用户 → 进用户主页
+    if (data.exactRepo) {
+      await openRepoByFullName(data.exactRepo.full_name);
+      return;
+    }
     if (data.exact) {
       await loadUser(data.exact.login);
-    } else if (data.candidates && data.candidates.length) {
-      showSuggest(data.candidates, q);
+      return;
+    }
+    const items = mixLookupItems(data);
+    if (items.length) {
+      showLookupSuggest(items, q);
     } else {
-      toast(`没找到用户「${q}」`, 'error');
+      toast(`没找到用户或仓库「${q}」`, 'error');
     }
   } catch (e) {
     handleApiError(e);
@@ -956,6 +964,32 @@ function rememberUser(u) {
   }
 }
 
+/** 联想下拉里的一行：用户和仓库共用一套外壳，靠 kind 区分 */
+function suggestItemHtml(item, i) {
+  if (item.kind === 'repo') {
+    const desc = item.description || '暂无描述';
+    const meta = `${item.language ? `<i class="lang-dot" style="background:${langColor(item.language)}"></i>` : ''}
+      <span class="suggest-star">${icon('star', 10)}${item.stars || 0}</span>`;
+    return `<button class="suggest-item" type="button" data-repo="${escapeHtml(item.full_name)}" data-idx="${i}">
+      <span class="suggest-ico">${icon(item.fork ? 'git-fork' : 'folder', 15)}</span>
+      <span class="suggest-text">
+        <span class="suggest-name">${escapeHtml(item.full_name)}</span>
+        <span class="suggest-sub">${escapeHtml(desc)}</span>
+      </span>
+      <span class="suggest-meta">${meta}</span>
+      <span class="suggest-type">仓库</span>
+    </button>`;
+  }
+  return `<button class="suggest-item" type="button" data-login="${escapeHtml(item.login)}" data-idx="${i}">
+    <img src="${escapeHtml(item.avatar || '')}" alt="" loading="lazy">
+    <span class="suggest-text">
+      <span class="suggest-name">${escapeHtml(item.login)}</span>
+      ${item.name ? `<span class="suggest-sub">${escapeHtml(item.name)}</span>` : ''}
+    </span>
+    <span class="suggest-type">${item.type === 'Organization' ? '组织' : '用户'}</span>
+  </button>`;
+}
+
 /** 统一渲染下拉：结果、最近看过、没匹配上，都走这一个出口 */
 function renderSuggest({ head, items, hint, empty }) {
   state.suggestItems = items || [];
@@ -976,24 +1010,34 @@ function renderSuggest({ head, items, hint, empty }) {
   DOM.searchInput.setAttribute('aria-expanded', 'true');
   DOM.suggest.innerHTML = `
     ${head ? `<div class="suggest-head">${head}</div>` : ''}
-    ${state.suggestItems.map((u, i) => `
-      <button class="suggest-item" type="button" data-login="${escapeHtml(u.login)}" data-idx="${i}">
-        <img src="${escapeHtml(u.avatar || '')}" alt="" loading="lazy">
-        <span class="suggest-text">
-          <span class="suggest-name">${escapeHtml(u.login)}</span>
-          ${u.name ? `<span class="suggest-sub">${escapeHtml(u.name)}</span>` : ''}
-        </span>
-        <span class="suggest-type">${u.type === 'Organization' ? '组织' : '用户'}</span>
-      </button>`).join('')}
+    ${state.suggestItems.map(suggestItemHtml).join('')}
     ${hint ? `<div class="suggest-hint">${escapeHtml(hint)}</div>` : ''}`;
 }
 
-function showSuggest(candidates, query) {
-  if (!candidates || !candidates.length) return;
+/** lookup 的候选：用户与仓库交替，最长 12 条 */
+function mixLookupItems(data) {
+  const users = (data.candidates || []).map((u) => Object.assign({ kind: 'user' }, u));
+  const repos = (data.repos || []).map((r) => Object.assign({ kind: 'repo' }, r));
+  const out = [];
+  for (let i = 0; i < Math.max(users.length, repos.length) && out.length < 12; i += 1) {
+    if (users[i]) out.push(users[i]);
+    if (repos[i] && out.length < 12) out.push(repos[i]);
+  }
+  return out;
+}
+
+function showLookupSuggest(items, query) {
+  if (!items || !items.length) return;
   renderSuggest({
-    head: `没找到完全匹配的「${escapeHtml(query)}」，你要找的是：`,
-    items: candidates,
+    head: `没找到完全匹配的「${escapeHtml(query)}」，你要找的用户 / 仓库：`,
+    items,
   });
+}
+
+function pickSuggest(item) {
+  if (!item) return;
+  if (item.kind === 'repo') openRepoByFullName(item.full_name);
+  else loadUser(item.login);
 }
 
 function showRecent() {
@@ -1073,20 +1117,21 @@ function paintSuggest(q, data) {
   if (DOM.searchInput.value.trim().replace(/^@/, '') !== q) return;
   const items = data.items || [];
   if (!items.length) {
-    renderSuggest({ empty: `没有匹配「${escapeHtml(q)}」的用户，回车再试一次` });
+    renderSuggest({ empty: `没有匹配「${escapeHtml(q)}」的用户或仓库，回车再试一次` });
     return;
   }
   renderSuggest({
-    head: `匹配「${escapeHtml(q)}」的用户`,
+    head: `匹配「${escapeHtml(q)}」的用户 / 仓库`,
     items,
-    hint: data.partial ? '搜索接口配额紧张，只显示了精确匹配的那位' : '',
+    hint: data.partial ? '搜索接口配额紧张，暂时只显示了精确匹配的结果' : '',
   });
 }
 
-async function loadUser(login) {
+async function loadUser(login, { repo = '' } = {}) {
   hideSuggest();
   setBusy(true);
-  DOM.searchInput.value = login;
+  // 从仓库搜索结果进来时，输入框保留 owner/name，而不是只留下 owner
+  DOM.searchInput.value = repo || login;
   localStorage.setItem('cl.lastUser', login);
   try {
     const [user, repoData] = await Promise.all([
@@ -1107,9 +1152,10 @@ async function loadUser(login) {
     renderUser();
     renderRepos();
     renderDetail();
-    const first = state.repos.find((r) => !r.fork) || state.repos[0];
-    if (first) {
-      await loadRepo(first.full_name);
+    const fallback = state.repos.find((r) => !r.fork) || state.repos[0];
+    const target = repo || (fallback && fallback.full_name);
+    if (target) {
+      await loadRepo(target);
     } else {
       state.repo = null;
       state.meta = null;
@@ -1123,6 +1169,21 @@ async function loadUser(login) {
   } finally {
     setBusy(false);
   }
+}
+
+/** 打开任意仓库（搜索结果里的 owner/name）：名字属于当前用户就复用现成的仓库列表 */
+async function openRepoByFullName(fullName) {
+  const name = String(fullName || '').trim();
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(name)) return;
+  const owner = name.split('/')[0];
+  hideSuggest();
+  localStorage.setItem('cl.lastUser', owner);
+  if (state.user && state.user.login && state.user.login.toLowerCase() === owner.toLowerCase()) {
+    DOM.searchInput.value = name;
+    await loadRepo(name);
+    return;
+  }
+  await loadUser(owner, { repo: name });
 }
 
 async function loadRepo(fullName) {
@@ -1465,10 +1526,10 @@ function bindEvents() {
     }
     if (e.key === 'Enter') {
       if (!DOM.suggest.hidden && state.suggestIndex >= 0) {
-        const u = state.suggestItems[state.suggestIndex];
-        if (u) {
+        const item = state.suggestItems[state.suggestIndex];
+        if (item) {
           e.preventDefault();
-          loadUser(u.login);
+          pickSuggest(item);
         }
       }
       return;
@@ -1479,8 +1540,10 @@ function bindEvents() {
     }
   });
   DOM.suggest.addEventListener('click', (e) => {
-    const item = e.target.closest('[data-login]');
-    if (item) loadUser(item.dataset.login);
+    const item = e.target.closest('[data-login], [data-repo]');
+    if (!item) return;
+    if (item.dataset.repo) openRepoByFullName(item.dataset.repo);
+    else loadUser(item.dataset.login);
   });
   // 鼠标划过时同步高亮，避免键盘和鼠标两个高亮打架
   DOM.suggest.addEventListener('mousemove', (e) => {

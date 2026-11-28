@@ -2,3 +2,7 @@ node_modules/
 .env
 *.log
 .DS_Store
+
+# 本地工具文件与打包产物
+.workbuddy/
+*.tar.gz

@@ -153,6 +153,24 @@ function ghSoft(promise, fallback) {
   return promise.catch(() => fallback);
 }
 
+// search 接口有独立的、更紧的限额（匿名 10 次/分钟、认证 30 次/分钟）。
+// 搜索栏现在一次联想要同时查用户和仓库，撞墙的概率翻倍，所以统一走这里：
+// 一旦撞到 429，就冷却 1 分钟，期间不再往外发搜索请求。
+async function ghSearch(apiPath, token, ttl) {
+  if (Date.now() < searchCooldownUntil) {
+    const e = new Error('GitHub 搜索接口正在冷却，稍后再试');
+    e.status = 429;
+    e.hint = 'rate-limit';
+    throw e;
+  }
+  try {
+    return await gh(apiPath, token, ttl);
+  } catch (e) {
+    if (e.status === 429) searchCooldownUntil = Date.now() + 60000;
+    throw e;
+  }
+}
+
 /* --------------------------------------------------------------- 数据整形 */
 
 function slimUser(u) {
@@ -193,6 +211,18 @@ function slimRepo(r) {
     default_branch: r.default_branch || 'main',
     html_url: r.html_url,
   };
+}
+
+// 搜索联想里的仓库项：多带 kind / owner，前端据此把用户和仓库渲染成两种行
+function slimRepoHit(r) {
+  return Object.assign(slimRepo(r), {
+    kind: 'repo',
+    owner: (r.owner && r.owner.login) || String(r.full_name || '').split('/')[0],
+  });
+}
+
+function slimUserHit(u) {
+  return Object.assign(slimUser(u), { kind: 'user' });
 }
 
 function slimCommit(c) {
@@ -281,68 +311,109 @@ const handlers = {
     };
   },
 
-  // 用户名联想：在输入框里敲字就实时给候选。
-  // 前端 300ms 防抖，这里再缓存 5 分钟 + 撞限额后冷却 1 分钟，
-  // 免得一个人在输入框里打几个字母就把 search 配额刷干净。
+  // 搜索联想：用户与仓库一起给。
+  // - 纯用户名（不含 /）：并发查 /users/:login 精确匹配 + search/users + search/repositories
+  // - owner/name 形式：跳过用户搜索，先精确查 /repos/owner/name，再 search/repositories
+  // 前端 300ms 防抖，这里缓存 5 分钟 + 撞限额后冷却 1 分钟。
   '/api/suggest': async (params, token) => {
     const q = (params.get('q') || '').trim().replace(/^@/, '');
     if (!q) return { query: '', items: [], cool: 0 };
 
-    const items = [];
-    const seen = new Set();
+    const repoLike = q.includes('/');
+    const users = [];
+    const repos = [];
+    const seenU = new Set();
+    const seenR = new Set();
     let exactLogin = null;
-    const push = (u) => {
-      const s = slimUser(u);
-      if (!s || seen.has(s.login.toLowerCase())) return;
-      seen.add(s.login.toLowerCase());
-      items.push(s);
+    let exactRepo = null;
+
+    const pushUser = (u) => {
+      const s = slimUserHit(u);
+      if (!s || !s.login || seenU.has(s.login.toLowerCase())) return;
+      seenU.add(s.login.toLowerCase());
+      users.push(s);
+    };
+    const pushRepo = (r) => {
+      const s = slimRepoHit(r);
+      if (!s || !s.full_name || seenR.has(s.full_name.toLowerCase())) return;
+      seenR.add(s.full_name.toLowerCase());
+      repos.push(s);
     };
 
     const jobs = [];
-    if (LOGIN_RE.test(q)) {
+    if (!repoLike && LOGIN_RE.test(q)) {
       jobs.push(
         gh(`/users/${encodeURIComponent(q)}`, token, 300000)
           .then((u) => {
             if (!u) return;
             exactLogin = u.login;
-            push(u);
+            pushUser(u);
+          })
+          .catch(() => {})
+      );
+    }
+    if (repoLike && REPO_RE.test(q)) {
+      jobs.push(
+        gh(`/repos/${q}`, token, 300000)
+          .then((r) => {
+            if (!r) return;
+            exactRepo = r.full_name;
+            pushRepo(r);
           })
           .catch(() => {})
       );
     }
 
     let searchError = null;
-    if (Date.now() >= searchCooldownUntil) {
-      jobs.push(
-        gh(`/search/users?q=${encodeURIComponent(q)}&per_page=8`, token, 300000)
-          .then((r) => (r.items || []).forEach(push))
-          .catch((e) => {
-            searchError = e.message;
-            if (e.status === 429) searchCooldownUntil = Date.now() + 60000;
-          })
+    const searchJobs = [];
+
+    if (!repoLike) {
+      searchJobs.push(
+        ghSearch(`/search/users?q=${encodeURIComponent(q)}&per_page=6`, token, 300000)
+          .then((r) => (r.items || []).forEach(pushUser))
+          .catch((e) => { searchError = e.message; })
       );
-    } else {
-      searchError = 'rate-limit';
     }
+    searchJobs.push(
+      ghSearch(`/search/repositories?q=${encodeURIComponent(q)}&per_page=6`, token, 300000)
+        .then((r) => (r.items || []).forEach(pushRepo))
+        .catch((e) => { searchError = e.message; })
+    );
+    jobs.push(...searchJobs);
 
     await Promise.all(jobs);
 
-    // 精确匹配的那位永远排第一：搜索接口按 best match 排，可能把它挤到后面
-    if (exactLogin) {
-      const idx = items.findIndex((u) => u.login.toLowerCase() === exactLogin.toLowerCase());
-      if (idx > 0) items.unshift(items.splice(idx, 1)[0]);
+    // 精确匹配的永远排第一：搜索接口按 best match 排，可能把它挤到后面
+    if (exactLogin && users.length > 1) {
+      const idx = users.findIndex((u) => u.login.toLowerCase() === exactLogin.toLowerCase());
+      if (idx > 0) users.unshift(users.splice(idx, 1)[0]);
+    }
+    if (exactRepo && repos.length > 1) {
+      const idx = repos.findIndex((r) => r.full_name.toLowerCase() === exactRepo.toLowerCase());
+      if (idx > 0) repos.unshift(repos.splice(idx, 1)[0]);
+    }
+
+    // 用户/仓库交替排列，别让仓库全被挤到最下面；owner/name 查询则只出仓库
+    const items = [];
+    if (repoLike) {
+      repos.slice(0, 8).forEach((r) => items.push(r));
+    } else {
+      for (let i = 0; i < Math.max(users.length, repos.length) && items.length < 10; i += 1) {
+        if (users[i]) items.push(users[i]);
+        if (repos[i] && items.length < 10) items.push(repos[i]);
+      }
     }
 
     return {
       query: q,
-      items: items.slice(0, 8),
+      items,
       // 有结果但搜索接口没帮上忙：前端据此提示"只显示了精确匹配"
       partial: Boolean(searchError && items.length),
       cool: searchCooldownUntil > Date.now() ? Math.ceil((searchCooldownUntil - Date.now()) / 1000) : 0,
     };
   },
 
-  // 用户名搜索：先精确匹配用户，再给一组候选
+  // 回车确认：精确用户 → 用户；owner/name 精确仓库 → 仓库；否则给一组用户 + 仓库候选
   '/api/lookup': async (params, token) => {
     const q = (params.get('q') || '').trim().replace(/^@/, '');
     if (!q) {
@@ -350,19 +421,35 @@ const handlers = {
       e.status = 400;
       throw e;
     }
-    const out = { query: q, exact: null, candidates: [] };
+    const repoLike = q.includes('/');
+    const out = { query: q, exact: null, exactRepo: null, candidates: [], repos: [] };
     const jobs = [];
 
-    if (LOGIN_RE.test(q)) {
+    if (!repoLike && LOGIN_RE.test(q)) {
       jobs.push(
         gh(`/users/${encodeURIComponent(q)}`, token, 300000)
           .then((u) => (out.exact = slimUser(u)))
           .catch(() => {})
       );
     }
+    if (repoLike && REPO_RE.test(q)) {
+      jobs.push(
+        gh(`/repos/${q}`, token, 300000)
+          .then((r) => (out.exactRepo = slimRepoHit(r)))
+          .catch(() => {})
+      );
+    }
+
+    if (!repoLike) {
+      jobs.push(
+        ghSearch(`/search/users?q=${encodeURIComponent(q)}&per_page=12`, token, 120000)
+          .then((r) => (out.candidates = (r.items || []).map(slimUserHit)))
+          .catch((e) => (out.searchError = e.message))
+      );
+    }
     jobs.push(
-      gh(`/search/users?q=${encodeURIComponent(q)}&per_page=12`, token, 120000)
-        .then((r) => (out.candidates = (r.items || []).map(slimUser)))
+      ghSearch(`/search/repositories?q=${encodeURIComponent(q)}&per_page=12`, token, 120000)
+        .then((r) => (out.repos = (r.items || []).map(slimRepoHit)))
         .catch((e) => (out.searchError = e.message))
     );
 
